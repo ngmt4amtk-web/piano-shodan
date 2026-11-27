@@ -824,7 +824,7 @@ export class Adventure {
               score?.classList.add("battle-mistake");
               b.wrongShown = alignment.wrong;
             }
-            if (!finalTimer && matches.some(match => match.expectedIndex === this.battleEvents.length - 1))
+            if (!finalTimer && matches.length >= this.battleEvents.length - 1 && matches.some(match => match.expectedIndex === this.battleEvents.length - 1))
               finalTimer = this.battleLater(() => this.battleFinishListening(), 1200);
           }
           holder.reset();

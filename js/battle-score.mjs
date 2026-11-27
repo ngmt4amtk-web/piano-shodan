@@ -10,6 +10,9 @@ export function alignPerformance(expected, heard) {
   for (let i = 0; i <= expected.length; i++) for (let j = 0; j <= heard.length; j++) {
     if (!i && !j) continue;
     const options = [];
+    // 同点なら「後ろの音符をぬかす」を先に選ぶ。途中まで弾いた所で、聞こえた音を
+    // 課題の最後の同じ音へ当てず、前から順に当てるため。
+    if (i) options.push({ cost: dp[i - 1][j].cost + 1, op: 'missed', lastMatched: false });
     if (i && j && samePitch(expected[i - 1], heard[j - 1]))
       options.push({ cost: dp[i - 1][j - 1].cost, op: 'match', lastMatched: true });
     if (j) {
@@ -17,7 +20,6 @@ export function alignPerformance(expected, heard) {
       const retry = prev.lastMatched && i > 0 && samePitch(expected[i - 1], heard[j - 1]);
       options.push({ cost: prev.cost + (retry ? 0.1 : 1), op: retry ? 'retry' : 'wrong', lastMatched: retry });
     }
-    if (i) options.push({ cost: dp[i - 1][j].cost + 1, op: 'missed', lastMatched: false });
     dp[i][j] = options.reduce((a, b) => b.cost < a.cost ? b : a);
   }
   const matches = [];
@@ -48,7 +50,7 @@ export function scorePerformance(expected, heard, bpm) {
   const median = ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
   const rhythmMarks = ratios.map(ratio => {
     const difference = Math.abs(Math.log2(ratio / median));
-    return difference <= 0.25 ? '◎' : difference <= 0.5 ? '○' : '△';
+    return difference <= 0.4 ? '◎' : difference <= 0.8 ? '○' : '△';
   });
   const rhythm = rhythmMarks.length ? rhythmMarks.reduce((sum, mark) => sum + (mark === '◎' ? 1 : mark === '○' ? 0.5 : 0), 0) / rhythmMarks.length : 0;
   // Silence is a special case in the battle rules, not a 15-point clean performance.
@@ -58,7 +60,7 @@ export function scorePerformance(expected, heard, bpm) {
 
 export function damageFor(result, side, handicap) {
   let toOpponent = Math.round(result.total * 0.36) + (result.critical ? 8 : 0);
-  let toSelf = result.teacherJudgment ? ({ 100: 0, 65: 4, 30: 10 }[result.total] ?? 0) : Math.min(20, result.wrong * 4 + result.missed * 4 + result.rhythmMarks.filter(mark => mark === '△').length * 2 + (result.retries || 0));
+  let toSelf = result.teacherJudgment ? ({ 100: 0, 65: 4, 30: 10 }[result.total] ?? 0) : Math.min(20, result.wrong * 4 + result.missed * 4 + result.rhythmMarks.filter(mark => mark === '△').length + (result.retries || 0));
   if (!result.hits && !result.wrong && !result.total) toSelf = 0;
   if (side === 'teacher') {
     toOpponent = Math.round(toOpponent * (String(handicap).includes('こうげきは半分') ? 0.3 : 0.5));

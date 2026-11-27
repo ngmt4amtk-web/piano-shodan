@@ -1,4 +1,4 @@
-const VERSION = 'piano-shodan-52510a467e585b61fe67944cf442412d9ddd16055247b78cf243c0c6c2360c19';
+const VERSION = 'piano-shodan-f11ce51bebd6181a2ceb605ecb463c51d1d4901e99f3ce77319c3d2b5ab85ac6';
 // Replaced by build/stamp.py; includes every deployed asset.
 const FILES = [
   "./adventure.css",

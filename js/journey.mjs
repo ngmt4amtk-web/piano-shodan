@@ -1,5 +1,5 @@
 // Short lessons are assembled from the unchanged drill events.
-export const QUESTION_TYPES = ["play", "mimic", "finger", "note", "listen", "teacher"];
+export const QUESTION_TYPES = ["confirm", "finger", "note", "play", "mimic", "teacher"];
 
 export const BUDDY_LINES = [
   "やるじゃん。", "ふーん、できるんだ。", "今の、いい音。", "もう1こ、いく？",
@@ -43,10 +43,11 @@ export function adventureState(shodan) {
   a.dailyDraws = Number.isSafeInteger(a.dailyDraws) && a.dailyDraws >= 0 ? a.dailyDraws : 0;
   a.breaks = Number.isSafeInteger(a.breaks) && a.breaks >= 0 ? a.breaks : 0;
   a.input = ["mic", "keys", "teacher"].includes(a.input) ? a.input : "mic";
-  if (!a.resume || typeof a.resume.id !== "string" || !Number.isInteger(a.resume.index) || a.resume.index < 0 || a.resume.index > 6) a.resume = null;
+  if (!a.resume || typeof a.resume.id !== "string" || !Number.isInteger(a.resume.index) || a.resume.index < 0) a.resume = null;
   if (a.resume) {
+    a.resume.index = Math.min(5, a.resume.index);
     for (const field of ["combo", "best", "correct"]) {
-      if (!Number.isInteger(a.resume[field]) || a.resume[field] < 0 || a.resume[field] > 7) a.resume[field] = 0;
+      if (!Number.isInteger(a.resume[field]) || a.resume[field] < 0) a.resume[field] = 0;
     }
   }
   if (!Number.isFinite(a.restUntil) || a.restUntil < 0) a.restUntil = 0;
@@ -84,34 +85,37 @@ export function buildLesson(drill, previous = drill, pos = drill.pos[0]) {
   const position = drill.positions[pos];
   const hand = drill.hands === "L" ? "L" : "R";
   const source = position.events[hand];
-  const earlyHand = previous.hands === "L" ? "L" : "R";
-  const early = previous.positions[previous.pos[0]].events[earlyHand];
-  const single = items => items.filter((n, i) => !items.slice(0, i).some(p => p.t === n.t));
-  const question = (type, events, extra = {}) => ({ type, events: events.map(n => ({ ...n })), hand, ...extra });
-  const simple = single(source);
-  const chord = drill.hands === "B" || new Set(source.map(n => n.t)).size !== source.length;
-  const allHands = drill.hands === "B" ? [...position.events.R, ...position.events.L].sort((a, b) => a.t - b.t || a.m - b.m) : source;
-  const barTimes = [...new Set(source.map(n => Math.floor(n.gt ?? n.t)))];
-  const firstGroups = (events, limit = 8) => {
+  const both = drill.hands === "B";
+  const all = both ? [...position.events.R.map(n => ({ ...n, hand: "R" })), ...position.events.L.map(n => ({ ...n, hand: "L" }))].sort((a,b) => a.t-b.t || a.m-b.m) : source.map(n => ({ ...n, hand }));
+  const hasChord = items => new Set(items.map(n => n.t)).size !== items.length;
+  const chord = !both && hasChord(source);
+  const split = events => {
     const times = [...new Set(events.map(n => n.t))];
-    let count = 0;
-    const chosen = [];
-    for (const t of times) {
-      const group = events.filter(n => n.t === t);
-      if (count && count + group.length > limit) break;
-      chosen.push(...group);
-      count += group.length;
-    }
-    return chosen;
+    const halfway = times[Math.max(1, Math.ceil(times.length / 2))] ?? Infinity;
+    return [events.filter(n => n.t < halfway), events.filter(n => n.t >= halfway)];
   };
-  const middle = source.filter(n => Math.floor(n.gt ?? n.t) === (barTimes[1] ?? barTimes[0])).slice(0, 8);
+  const [first, second] = split(source);
+  const left = both ? split(position.events.L)[1] : [];
+  const question = (type, events, extra = {}) => ({ type, events: events.map(n => ({ ...n })), hand, ...extra });
+  const numbered = source.filter(n => Number.isInteger(n.f) && n.f >= 1 && n.f <= 5);
+  const picks = [];
+  for (const n of numbered) if (!picks.some(p => p.f === n.f)) picks.push(n);
+  for (const n of numbered) if (picks.length < 3 && !picks.includes(n)) picks.push(n);
+  while (picks.length && picks.length < 3) picks.push(picks[picks.length % numbered.length]);
+  const previousDrills = (Array.isArray(previous) ? previous : [previous]).filter(d => d && d.id !== drill.id).slice(0, 1);
+  const candidates = previousDrills.flatMap(d => Object.entries(d.positions[d.pos[0]].events)
+    .flatMap(([h, events]) => events.filter(n => Number.isInteger(n.f) && n.f >= 1 && n.f <= 5).map(n => ({ ...n, hand: h, drill: d }))));
+  const currentNumbered = all.filter(n => Number.isInteger(n.f) && n.f >= 1 && n.f <= 5);
+  const matches = currentNumbered.flatMap(now => candidates.filter(n => (n.m - now.m) % 12 === 0).map(before => ({ now, before })));
+  const match = matches[0];
+  const remembered = match ? match.before : (first.find(n => n.f) || numbered[0]);
+  const fallback = source[0];
   return [
-    question("play", single(early).slice(0, 4), { hand: earlyHand, warmup: true, drillId: previous.id }),
-    question(simple.some(n => n.f) ? "finger" : "note", [simple.find(n => n.f) || simple[0]]),
-    question("listen", simple.slice(0, 2)),
-    question(chord ? "teacher" : "note", chord ? firstGroups(allHands) : simple.slice(0, 1), { hand: drill.hands === "B" ? "B" : hand }),
-    question(chord ? "teacher" : "mimic", chord ? firstGroups(allHands) : middle.length ? middle : source.slice(0, 4), { hand: drill.hands === "B" ? "B" : hand }),
-    question(chord ? "teacher" : "play", chord ? firstGroups(allHands) : single(source.filter(n => n.t >= (middle[0]?.t ?? 0))).slice(0, 8), { hand: drill.hands === "B" ? "B" : hand }),
-    question(chord ? "teacher" : "play", chord ? allHands : source, { finale: true, hand: drill.hands === "B" ? "B" : hand })
+    question("confirm", all, { hand: both ? "B" : hand }),
+    question(numbered.length ? "finger" : "note", numbered.length ? picks.slice(0, 3) : [fallback], { quiz: true }),
+    question(chord || (both && hasChord(source)) ? "teacher" : "play", first, { hand }),
+    question(remembered ? "finger" : "note", [remembered || fallback], { recall: true, hand: match?.before.hand || hand, drillId: match ? match.before.drill.id : drill.id, previousTitle: match ? match.before.drill.title : null, currentFinger: match ? match.now.f : null, currentHand: match?.now.hand || hand }),
+    question(chord || (both && hasChord(position.events.L)) ? "teacher" : both ? "play" : "mimic", both ? (left.length ? left : position.events.L) : (second.length ? second : source), { hand: both ? "L" : hand }),
+    question(both || chord ? "teacher" : "play", all, { finale: true, hand: both ? "B" : hand })
   ];
 }

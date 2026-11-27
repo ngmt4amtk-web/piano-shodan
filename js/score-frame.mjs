@@ -8,12 +8,17 @@ export function scoreFrame(layout) {
   return [x, top, w, bottom - top];
 }
 // Keep all notes at one onset together when paging chords and both hands.
-export function scorePages(events, limit) {
+export function scorePages(events, limit, byTime = false) {
   const pages = [[]];
+  const groups = [];
   for (const event of events) {
+    if (!groups.length || groups.at(-1)[0].t !== event.t) groups.push([]);
+    groups.at(-1).push(event);
+  }
+  for (const group of groups) {
     const page = pages.at(-1);
-    if (page.length >= limit && page.at(-1).t !== event.t) pages.push([]);
-    pages.at(-1).push(event);
+    if (page.length && (byTime ? new Set(page.map(n => n.t)).size >= limit : page.length + group.length > limit)) pages.push([]);
+    pages.at(-1).push(...group);
   }
   return pages.filter(page => page.length);
 }
@@ -51,7 +56,7 @@ export function highlightNote(n, lines, done = false) {
   const bottom = Math.max(n.y + .8, staff?.[4] ?? n.y + 2);
   return svgNode("rect", { class: "score-highlight", x: n.x - 1.25, y: top, width: 2.5, height: bottom - top, rx: .5, fill: done ? "#9be3b9" : "#ffe14d", "fill-opacity": done ? .35 : .55, "pointer-events": "none" });
 }
-export function addBassNames(svg, notes, enabled = true, lines = null) {
+export function addBassNames(svg, notes, enabled = true, lines = null, extraBelow = 0) {
   if (!enabled) return;
   const names = ["ド", "ド#", "レ", "レ#", "ミ", "ファ", "ファ#", "ソ", "ソ#", "ラ", "ラ#", "シ"];
   const bass = notes.filter(n => n.hand === "L");
@@ -69,7 +74,7 @@ export function addBassNames(svg, notes, enabled = true, lines = null) {
   const fingers = [...svg.querySelectorAll('[aria-label="ゆびばんごう"] text')]
     .map(t => Number(t.getAttribute("y"))).filter(y => Number.isFinite(y) && y > staffTop);
   const lowest = Math.max(staffBottom, ...bass.map(n => n.y + .6), ...fingers.map(y => y + .3));
-  const top = lowest + 1.9;
+  const top = lowest + 1.9 + extraBelow;
   const step = 1.65;
   const group = svgNode("g", { class: "bass-names", "pointer-events": "none" });
   let bottom = top;
@@ -78,7 +83,7 @@ export function addBassNames(svg, notes, enabled = true, lines = null) {
     const chord = column.sort((a, b) => b.m - a.m).filter(n => !seen.has(n.m) && seen.add(n.m));
     chord.forEach((n, i) => {
       const y = top + i * step;
-      const label = svgNode("text", { class: "bass-name", x: n.x, y, "font-size": 1.5, "font-family": "Hiragino Maru Gothic ProN, sans-serif", "font-weight": "bold", "text-anchor": "middle", fill: "#2b4a9a" });
+      const label = svgNode("text", { class: "bass-name", x: n.x, y, "font-size": 2.1, "font-family": "Hiragino Maru Gothic ProN, sans-serif", "font-weight": "bold", "text-anchor": "middle", fill: "#2b4a9a" });
       label.textContent = names[(n.m % 12 + 12) % 12];
       group.append(label);
       bottom = Math.max(bottom, y + .5);
@@ -91,4 +96,11 @@ export function addBassNames(svg, notes, enabled = true, lines = null) {
     svg.setAttribute("viewBox", box.join(" "));
     if (svg.hasAttribute("height")) svg.setAttribute("height", box[3]);
   }
+}
+
+// かくにん画面では右手の音にも名前を付ける。
+export function addTrebleNames(svg, notes, lines) {
+  const right = notes.filter(n => n.hand === "R").map(n => ({ ...n, hand: "L" }));
+  if (!right.length) return;
+  addBassNames(svg, right, true, lines?.length === 10 ? lines.slice(0, 5) : lines);
 }

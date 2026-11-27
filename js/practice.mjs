@@ -12,9 +12,11 @@ const ALL_KEYS = Array.from({ length: 88 }, (_, i) => i + 21);
 // 音の部品が動き出さずに止まる。1回開いたマイクを、ピアノの音と同じ
 // 動いている AudioContext の上で使い回す（判定の pitch.js は変えない）。
 let shared = null;
+let micGeneration = 0;
 const withTimeout = (promise, ms, label) => Promise.race([promise,
   new Promise((_, reject) => setTimeout(() => reject(Error(label)), ms))]);
 export function releaseMic() {
+  micGeneration++;
   if (!shared) return;
   const { stream, nodes, piano } = shared;
   shared = null;
@@ -22,7 +24,7 @@ export function releaseMic() {
   stream.getTracks().forEach(track => { try { track.stop(); } catch {} });
   nodes.forEach(node => { try { node.disconnect(); } catch {} });
 }
-async function openMic(piano) {
+export async function openMic(piano) {
   const live = shared && shared.stream.getAudioTracks().some(t => t.readyState === "live" && !t.muted);
   if (live && shared.ctx === piano?.context && shared.ctx.state !== "closed") {
     if (shared.ctx.state !== "running") await withTimeout(piano.unlock(), 3000, "mic resume");
@@ -30,12 +32,15 @@ async function openMic(piano) {
   }
   releaseMic();
   if (!piano) return createMic();
+  const generation = micGeneration;
   piano.micActive = true;
   if (navigator.audioSession) navigator.audioSession.type = "play-and-record";
   const stream = await navigator.mediaDevices.getUserMedia({ audio: {
     echoCancellation: false, autoGainControl: false, noiseSuppression: false, channelCount: 1 } });
   try {
+    if (generation !== micGeneration) { stream.getTracks().forEach(track => track.stop()); throw Error("mic cancelled"); }
     await withTimeout(piano.unlock(), 3000, "mic resume");
+    if (generation !== micGeneration) { stream.getTracks().forEach(track => track.stop()); throw Error("mic cancelled"); }
     const ctx = piano.context;
     const src = ctx.createMediaStreamSource(stream);
     const hp = ctx.createBiquadFilter();
@@ -62,8 +67,8 @@ async function openMic(piano) {
     }));
     return handle;
   } catch (error) {
-    shared = { stream, nodes: [], piano };
-    releaseMic();
+    stream.getTracks().forEach(track => { try { track.stop(); } catch {} });
+    if (generation === micGeneration && !shared) piano.micActive = false;
     throw error;
   }
 }

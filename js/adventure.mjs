@@ -1,5 +1,7 @@
-import { scoreFrame, tightFrame, scorePages, highlightNote, insertScoreLayer, addBassNames } from "./score-frame.mjs";
-import { Practice, noteName } from "./practice.mjs";
+import { scoreFrame, tightFrame, scorePages, highlightNote, insertScoreLayer, addBassNames, addTrebleNames } from "./score-frame.mjs";
+import { Practice, noteName, openMic, releaseMic } from "./practice.mjs";
+import { createHolder, detect, TOL } from "./pitch.js";
+import { alignPerformance, scorePerformance, damageFor } from "./battle-score.mjs";
 import { childWords } from "./child-text.mjs";
 import { day } from "./state.mjs";
 import { adventureState, BUDDY_LINES, WORLDS, buildLesson, needsBreak,
@@ -13,16 +15,19 @@ const image = (name, cls = "", alt = "") =>
 const B = (label, action, cls = "", extra = "") =>
   `<button type="button" class="${cls}" data-game="${action}" ${extra}>${label}</button>`;
 const TITLES = {
-  play: "ピアノでひこう", mimic: "まねしてひこう", finger: "どのゆび？",
+  confirm: "音と ゆびを たしかめよう", play: "ピアノでひこう", mimic: "まねしてひこう", finger: "どのゆび？",
   note: "この音を、ピアノでひこう", listen: "どっちが高い？", rhythm: "リズムをたたこう", teacher: "先生に聞いてもらおう"
 };
 const WHITE = [0, 2, 4, 5, 7, 9, 11, 12];
-const RULES = ["ミス5回でまけ", "速いほうが勝ち", "先生は左手だけ", "先生は目をつぶる", "先生はしゃべりながら", "1回だけやり直し"];
+const RULES = ["先生は左手でひく", "先生は目をつぶる", "先生はしゃべりながら", "先生は2ばいの速さ", "先生のこうげきは半分", "先生は小ゆびだけ"];
 
 export class Adventure {
   constructor({ root, store, piano, catalog, songs, navigate, notify }) {
     Object.assign(this, { root, store, piano, catalog, songs, navigate, notify });
     this.cache = new Map();
+    this.battleTimers = new Set();
+    this.lessonTimers = new Set();
+    this.waitResolvers = new Map();
     this.serial = 0;
     root.addEventListener("click", event => {
       const el = event.target.closest("[data-game]");
@@ -33,8 +38,12 @@ export class Adventure {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         this.practice?.stop();
+        if (this.route === "boss" && this.battle?.active) { this.clearBattleTimers(); this.stopBattleMic(); this.applyBattleDamage(); this.battle.phase = "paused"; }
         this.modelToken = (this.modelToken || 0) + 1;
         if (this.lesson && this.route === "lesson") this.persistLesson();
+      } else if (this.route === "boss" && this.battle?.active && this.battle.phase === "paused") {
+        if (!this.battle.child || !this.battle.teacher || this.battle.round >= 8) this.endBattle(false);
+        else this.renderBattle();
       } else if (this.lesson && this.route === "lesson") {
         this.renderQuestion(true).catch(error => this.fail(error));
       }
@@ -64,11 +73,34 @@ export class Adventure {
       <span class="mini-xp">★ ${this.a.xp}</span></header>
       <main class="ad-main ${cls}"><h1 tabindex="-1">${esc(title)}</h1>${body}</main>`;
   }
+  clearBattleTimers() { for (const timer of this.battleTimers) clearTimeout(timer); for (const timer of this.battleTimers) { this.waitResolvers.get(timer)?.(); this.waitResolvers.delete(timer); } this.battleTimers.clear(); }
+  battleLater(fn, delay) {
+    const b = this.battle, token = b.token, round = b.round;
+    const timer = setTimeout(() => { this.battleTimers.delete(timer); if (this.battle !== b || !b.active || b.token !== token || b.round !== round) return; fn(); }, delay);
+    this.battleTimers.add(timer); return timer;
+  }
+  clearLessonTimers() { for (const timer of this.lessonTimers) clearTimeout(timer); for (const timer of this.lessonTimers) { this.waitResolvers.get(timer)?.(); this.waitResolvers.delete(timer); } this.lessonTimers.clear(); }
+  lessonLater(fn, delay) {
+    const lesson = this.lesson, id = lesson.id, index = lesson.index;
+    const timer = setTimeout(() => { this.lessonTimers.delete(timer); if (this.route !== "lesson" || this.lesson !== lesson || this.lesson.id !== id || this.lesson.index !== index) return; fn(); }, delay);
+    this.lessonTimers.add(timer); return timer;
+  }
+  waitLesson(delay) {
+    return new Promise(resolve => { const timer = this.lessonLater(() => { this.waitResolvers.delete(timer); resolve(); }, delay); this.waitResolvers.set(timer, resolve); });
+  }
+  waitBattle(delay) {
+    return new Promise(resolve => { const timer = this.battleLater(() => { this.waitResolvers.delete(timer); resolve(); }, delay); this.waitResolvers.set(timer, resolve); });
+  }
   leave() {
+    this.clearLessonTimers();
+    this.clearBattleTimers();
+    releaseMic();
     if (this.lesson && this.route === "lesson") this.persistLesson();
     this.lesson = null;
     this.serial++;
     this.practice?.stop();
+    this.stopBattleMic();
+    if (this.battle) this.battle.active = false;
     this.practice = null;
     this.modelToken = (this.modelToken || 0) + 1;
     clearTimeout(this.transition);
@@ -200,14 +232,15 @@ export class Adventure {
     this.serial++;
     this.busy = false;
     const drill = this.catalog.drills.find(d => d.id === id) || this.catalog.drills[0];
-    const previous = this.catalog.drills[Math.max(0, this.catalog.drills.indexOf(drill) - 1)];
+    const drillIndex = this.catalog.drills.indexOf(drill);
+    const previous = this.catalog.drills.slice(Math.max(0, drillIndex - 1), drillIndex).reverse();
     const resume = this.a.resume?.id === drill.id ? this.a.resume : null;
     const questions = buildLesson(drill, previous);
     const branch = resume?.branch || this.a.branch;
     if (this.a.input === "teacher") this.a.input = "mic";
     this.a.branch = null;
-    this.lesson = { id: drill.id, drill, questions, branch, index: resume ? Math.max(0, Math.min(6, resume.index || 0)) : 0,
-      combo: resume?.combo || 0, best: resume?.best || 0, correct: resume?.correct || 0 };
+    this.lesson = { id: drill.id, drill, questions, branch, index: resume ? Math.max(0, Math.min(questions.length - 1, resume.index || 0)) : 0,
+      combo: Math.min(questions.length, resume?.combo || 0), best: Math.min(questions.length, resume?.best || 0), correct: Math.min(questions.length, resume?.correct || 0) };
     this.a.introduced = true;
     this.store.state.shodan.lastDrill = drill.id;
     if (!this.store.state.lessonStart || Date.now() - this.store.state.lessonStart > 1800000 || this.a.sessionEnded) {
@@ -228,7 +261,7 @@ export class Adventure {
   async layoutFor(q) {
     const d = this.catalog.drills.find(d => d.id === q.drillId) || this.lesson.drill;
     const p = d.positions[d.pos[0]];
-    const key = p.layouts[d.hands === "B" && q.type === "teacher" ? "B" : q.hand];
+    const key = p.layouts[d.hands === "B" && q.hand === "B" ? "B" : q.hand];
     if (!this.cache.has(key)) {
       const response = await fetch(new URL("../data/drills/" + key, import.meta.url));
       if (!response.ok) throw Error("楽ふがとどきません。もう1回ひらこう。");
@@ -240,6 +273,7 @@ export class Adventure {
     return this.cache.get(key);
   }
   async renderQuestion(resuming = false) {
+    this.clearLessonTimers();
     this.practice?.stop();
     this.busy = false;
     this.modelToken = (this.modelToken || 0) + 1;
@@ -250,14 +284,14 @@ export class Adventure {
     this.route = "lesson";
     const q = this.q();
     q.type = q.originalType || q.type;
-    this.shell(TITLES[q.type], `<div class="lesson-top"><div class="lesson-progress" role="progressbar" aria-label="レッスンのすすみぐあい" aria-valuemin="0" aria-valuemax="7" aria-valuenow="${this.lesson.index}"><span style="width:${this.lesson.index / 7 * 100}%"></span></div><strong>${this.lesson.index + 1}/7</strong><span class="combo">${this.lesson.combo} れんぞく</span></div>
+    this.shell(q.recall ? "おもいだしクイズ" : TITLES[q.type], `<div class="lesson-top"><div class="lesson-progress" role="progressbar" aria-label="レッスンのすすみぐあい" aria-valuemin="0" aria-valuemax="${this.lesson.questions.length}" aria-valuenow="${this.lesson.index}"><span style="width:${this.lesson.index / this.lesson.questions.length * 100}%"></span></div><strong>${this.lesson.index + 1}/${this.lesson.questions.length}</strong><span class="combo">${this.lesson.combo} れんぞく</span></div>
       <section class="question-stage" data-type="${q.type}">
         <div class="question-buddy">${this.say(q.finale ? "さいご、つなげてみよ。" : q.warmup ? "まず、4つひこう。" : this.line(this.lesson.index + this.a.xp))}</div>
         <div class="question-content"><div class="question-caption">${q.hand === "B" ? "りょう手" : q.hand === "L" ? "左手" : "右手"}${q.finale ? "・さいごまで" : ""}</div>
           <div id="question-score" class="question-score" aria-label="楽ふをよみこみ中" role="status">楽ふをひらいてるよ…</div>
           <div id="note-trail" class="note-trail"></div><p id="question-status" role="status" aria-live="polite"></p>
-          <div id="question-controls"></div><div class="question-tools">${B("おてほん", "model", "small-button")}${B("ヒント", "hint", "small-button")}${B("もう1回", "repeat", "small-button")}</div>
-          <details class="input-options"><summary>ひき方をかえる</summary><div>${B("ピアノ・マイク", "input:mic")}${B("画面のけんばん", "input:keys")}${B("先生チェック", "input:teacher")}</div></details>
+          <div id="question-controls"></div><div class="question-tools">${q.type === "confirm" ? "" : `${B("おてほん", "model", "small-button")}${B("ヒント", "hint", "small-button")}${B("もう1回", "repeat", "small-button")}`}</div>
+          <details class="input-options" ${["confirm", "finger", "note"].includes(q.type) ? "hidden" : ""}><summary>ひき方をかえる</summary><div>${B("ピアノ・マイク", "input:mic")}${B("画面のけんばん", "input:keys")}${B("先生チェック", "input:teacher")}</div></details>
         </div>
       </section>`, "lesson-main");
     this.layout = await this.layoutFor(q);
@@ -273,7 +307,9 @@ export class Adventure {
     this.persistLesson();
     window.scrollTo(0, 0);
     this.root.querySelector("h1")?.focus({ preventScroll: true });
-    if (["play", "mimic", "note"].includes(q.type)) {
+    if (q.type === "confirm") {
+      this.confirmModel();
+    } else if (["play", "mimic"].includes(q.type)) {
       if (this.a.input === "teacher") this.teacherFallback();
       else if (q.type === "mimic" && !resuming) await this.model(true);
       else await this.listenForNotes();
@@ -290,17 +326,22 @@ export class Adventure {
     if (!host || !this.layout) return;
     const q = this.q();
     const events = q.events;
-    const chunkSize = host.clientWidth < 440 ? 4 : 8;
-    const pages = scorePages(events, chunkSize);
+    const target = events[Math.min(index, events.length - 1)];
+    // クイズでは問題の音を含む元の手の楽譜を、その前後とともに示す。
+    const quiz = q.type === "finger" || q.type === "note";
+    const context = quiz ? this.layout.notes.filter(n => n.hand === (q.hand || target.hand)).map(n => ({ ...n, t: n.t })) : events;
+    const chunkSize = q.type === "confirm" || quiz ? 5 : host.clientWidth < 440 ? 4 : 8;
+    const pages = scorePages(context, chunkSize, q.hand === "B");
     const selected = q.type === "teacher" ? Math.min(this.scorePage || 0, pages.length - 1) :
-      pages.findIndex(page => page.includes(events[Math.min(index, events.length - 1)]));
+      pages.findIndex(page => quiz ? page.some(n => n.m === target.m && Math.abs(n.t - (target.gt ?? target.t)) < .0001) : page.includes(target));
     const visible = pages[Math.max(0, selected)];
-    const chunk = events.indexOf(visible[0]);
-    const notes = this.layout.notes.filter(n => visible.some(e => e.m === n.m && Math.abs((e.gt ?? e.t) - n.t) < .0001));
+    const chunk = Math.max(0, events.indexOf(visible[0]));
+    const notes = this.layout.notes.filter(n => visible.some(e => (!e.hand || e.hand === n.hand) && e.m === n.m && Math.abs((e.gt ?? e.t) - n.t) < .0001));
     const svg = new DOMParser().parseFromString(this.layout.source, "image/svg+xml").documentElement;
     svg.setAttribute("role", "img");
     svg.setAttribute("aria-label", `${q.hand === "L" ? "左手" : "右手"}の楽ふ。${visible.map(n => noteName(n.m)).join("、")}`);
     if (["finger", "note"].includes(q.type)) svg.querySelector('[aria-label="ゆびばんごう"]')?.remove();
+    if (q.type === "confirm") svg.querySelectorAll('[aria-label="ゆびばんごう"] text').forEach(text => text.setAttribute("font-size", "2.6"));
     const stripped = ["finger", "note"].includes(q.type);
     const [x, , w] = scoreFrame(this.layout);
     const [, y, , h] = tightFrame(this.layout, notes, stripped);
@@ -317,12 +358,32 @@ export class Adventure {
       const layer = document.createElementNS("http://www.w3.org/2000/svg", "g");
       layer.classList.add("score-highlights");
       for (const n of notes) {
-        const eventIndex = events.findIndex((e, i) => i >= chunk && e.m === n.m && Math.abs((e.gt ?? e.t) - n.t) < .0001);
+        if (quiz) {
+          if (n.m === target.m && Math.abs(n.t - (target.gt ?? target.t)) < .0001) {
+            if (q.type === "note") {
+              const band = highlightNote(n, this.layout.staffLines, false);
+              band.setAttribute("y", n.y - .45);
+              band.setAttribute("height", .9);
+              layer.append(band);
+            }
+            const ring = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
+            for (const [key, value] of Object.entries({cx: n.x, cy: n.y, rx: 1.15, ry: .85, fill: "#e43d45", opacity: .7, class: "quiz-target"})) ring.setAttribute(key, value);
+            layer.append(ring);
+          }
+          continue;
+        }
+        const eventIndex = events.findIndex((e, i) => i >= chunk && (!e.hand || e.hand === n.hand) && e.m === n.m && Math.abs((e.gt ?? e.t) - n.t) < .0001);
         if (eventIndex > index) continue;
         layer.append(highlightNote(n, this.layout.staffLines, eventIndex < index));
       }
       insertScoreLayer(svg, layer);
-      addBassNames(svg, notes, this.store.state.shodan.bassNames !== false, this.layout.staffLines);
+      if (quiz) {
+        const chosen = notes.filter(n => n.m === target.m && Math.abs(n.t - (target.gt ?? target.t)) < .0001);
+        addBassNames(svg, chosen.map(n => ({ ...n, hand: "L" })), true, this.layout.staffLines, 3.5);
+      } else {
+        addBassNames(svg, notes, q.type === "confirm" || this.store.state.shodan.bassNames !== false, this.layout.staffLines);
+        if (q.type === "confirm") addTrebleNames(svg, notes, this.layout.staffLines);
+      }
       svg.addEventListener("click", e => {
         const point = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
         const nearest = notes.map(n => ({ n, d: Math.hypot(n.x - point.x, n.y - point.y) })).sort((a, b) => a.d - b.d)[0];
@@ -350,11 +411,12 @@ export class Adventure {
     host.removeAttribute("aria-label");
     const trail = this.root.querySelector("#note-trail");
     trail.dataset.index = index;
-    trail.innerHTML = visible.map((n, i) => `<span aria-label="${noteName(n.m)}" class="note-pebble ${chunk + i < index ? "played" : ""}" ${chunk + i === index ? 'aria-current="step"' : ""}>${chunk + i < index ? "✓" : ""}</span>`).join("");
-    const target = events[index];
+    if (q.type === "finger" && q.quiz) {
+      trail.innerHTML = q.events.map((n, i) => `<span class="note-pebble ${i < index ? "played" : ""}" ${i === index ? 'aria-current="step"' : ""}>${i < index ? "✓" : ""}</span>`).join("");
+    } else trail.innerHTML = visible.map((n, i) => `<span aria-label="${noteName(n.m)}" class="note-pebble ${chunk + i < index ? "played" : ""}" ${chunk + i === index ? 'aria-current="step"' : ""}>${chunk + i < index ? "✓" : ""}</span>`).join("");
     const keyboard = this.root.querySelector("#question-controls .ad-keyboard");
     if (keyboard && target && !keyboard.querySelector(`[data-midi="${target.m}"]`)) {
-      this.root.querySelector("#question-controls").innerHTML = this.keys("key", Math.floor(target.m / 12) * 12);
+      keyboard.outerHTML = this.keys(q.type === "confirm" ? "confirm-key" : "key", Math.floor(target.m / 12) * 12);
     }
   }
 
@@ -367,14 +429,19 @@ export class Adventure {
   controls() {
     const q = this.q();
     const host = this.root.querySelector("#question-controls");
-    if (["play", "mimic", "note"].includes(q.type)) {
+    if (q.type === "confirm") {
+      host.innerHTML = this.keys("confirm-key") + `<div class="confirm-buttons">${B("もう1回きく", "confirm-repeat", "small-button")}${B("わかった！", "confirm-done", "big-button")}</div>`;
+    } else if (q.type === "note") {
+      host.innerHTML = this.keys();
+      this.setStatus(q.recall ? "さっき ひいた この音は？" : "この音を画面のけんばんでおそう。");
+    } else if (["play", "mimic"].includes(q.type)) {
       host.innerHTML = this.a.input === "keys" ? this.keys() :
         `<div class="mic-listening"><span class="sound-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span>マイク オン</span></div>${B("先生チェックにする", "fallback", "small-button")}`;
     } else if (q.type === "finger") {
-      const correct = q.events[0].f || 1;
-      const choices = [1, 2, 3, 4, 5].filter(n => n !== (correct === 5 ? 1 : 5));
+      const choices = [1, 2, 3, 4, 5];
       host.innerHTML = `<div class="finger-answers" role="group" aria-label="ゆびをえらぶ">${choices.map(n => B(`<strong>${n}</strong><span>${["", "おやゆび", "ひとさしゆび", "中ゆび", "くすりゆび", "小ゆび"][n]}</span>`, "answer:" + n, "finger-choice")).join("")}</div>`;
-      this.setStatus("この音は、何ばんのゆび？");
+      if (q.quiz) { try { this.piano.note(q.events[this.noteIndex].m); } catch {} }
+      this.setStatus(q.recall ? (q.previousTitle ? `1つまえの「${q.previousTitle}」では、この音を何ばんでひいた？` : "さっき ひいた この音は、何ばんだった？") : `この音は、何ばんのゆび？　${this.noteIndex + 1}/3`);
     } else if (q.type === "listen") {
       host.innerHTML = `<div class="listen-answers">${B("1こめ", "answer:first", "big-button")}${B("2こめ", "answer:second", "big-button")}</div>`;
     } else if (q.type === "rhythm") {
@@ -387,6 +454,23 @@ export class Adventure {
   setStatus(text, kind = "") {
     const el = this.root.querySelector("#question-status");
     if (el) { el.textContent = text; el.dataset.kind = kind; }
+  }
+  async confirmModel() {
+    const q = this.q();
+    const token = this.modelToken = (this.modelToken || 0) + 1;
+    try { await this.piano.unlock(); } catch { /* The visual guide still works. */ }
+    for (let i = 0; i < q.events.length; i++) {
+      if (token !== this.modelToken || this.route !== "lesson") return;
+      const n = q.events[i];
+      this.paintScore(i);
+      const key = this.root.querySelector(`[data-midi="${n.m}"]`);
+      key?.classList.add("key-hint");
+      if (key && n.f) key.insertAdjacentHTML("beforeend", `<b class="confirm-finger">${n.f}</b>`);
+      try { this.piano.note(n.m); } catch {}
+      await this.waitLesson(700);
+      key?.classList.remove("key-hint");
+      key?.querySelector(".confirm-finger")?.remove();
+    }
   }
   teacherFallback() {
     const q = this.q();
@@ -423,7 +507,7 @@ export class Adventure {
       onLevel: level => { const bars = this.root.querySelector(".sound-bars"); if (bars) bars.style.setProperty("--mic-level", Math.max(.15, level)); },
       onProgress: index => {
         this.paintScore(index);
-        if (index > 0) this.sound("note");
+        if (index > 0 && this.a.input === "keys") this.sound("note");
       },
       onEnd: () => this.correct()
     });
@@ -456,7 +540,7 @@ export class Adventure {
     const unit = 1.5;
     events.forEach(n => this.piano.note(n.m, start + (n.t - offset) * unit, Math.min(.65, (n.soundD ?? n.d) * unit)));
     const duration = (Math.max(...events.map(n => n.t + n.d)) - offset) * unit * 1000;
-    await new Promise(resolve => setTimeout(resolve, duration + 100));
+    await this.waitLesson(duration + 100);
     if (token !== this.modelToken || this.route !== "lesson") return;
     this.root.querySelector(".buddy-portrait")?.classList.remove("bouncing");
     this.setStatus("こんどは、きみのばん。");
@@ -524,7 +608,7 @@ export class Adventure {
     this.setStatus("✓ " + this.line(this.lesson.correct + 2), "correct");
     this.root.querySelectorAll("#question-controls button, .question-tools button, .input-options button").forEach(el => { el.disabled = true; });
     const index = this.lesson.index + 1;
-    this.transition = setTimeout(() => {
+    this.lessonLater(() => {
       if (index >= this.lesson.questions.length) this.finishLesson();
       else {
         this.lesson.index = index;
@@ -566,130 +650,248 @@ export class Adventure {
   bossSetup(ch) {
     this.bossCh = Math.max(0, Math.min(7, ch));
     this.battle = null;
+    this.rule = "";
+    this.spins = 0;
+    this.renderBossSetup();
+  }
+  renderBossSetup() {
     const world = WORLDS[this.bossCh];
-    const choices = [RULES[this.bossCh % RULES.length], RULES[(this.bossCh + 2) % RULES.length], RULES[(this.bossCh + 4) % RULES.length]];
-    this.rule = this.rule || choices[0];
     this.shell("先生とたいけつ", `<div class="boss-intro">${image(world.boss, "boss-intro-art")}<div><span class="eyebrow">BOSS ${this.bossCh + 1}</span><h2>${esc(this.a.bossNames[this.bossCh] || world.title)}</h2><p>きみと${esc(this.a.buddy)}で、いくぞ。</p></div></div>
-      <div class="boss-rules"><h3>ルールは、きみが決める。</h3><div class="rule-choices">${choices.map(rule => B(esc(rule), "rule:" + rule, this.rule === rule ? "selected" : "", `aria-pressed="${this.rule === rule}"`)).join("")}</div>
+      <div class="boss-rules"><h3>先生のハンデ</h3><p class="handicap-result">${esc(this.rule || "ルーレットで決めよう！")}</p>
+        ${B(this.spins ? "もう1回まわす" : "ルーレットをまわす", "battle-spin", "light-button", this.spins >= 2 ? "disabled" : "")}
         <label class="custom-rule-label">自分のルール<input id="custom-rule" maxlength="60" placeholder="こんなルールはどう？" value="${esc(this.customRule || "")}"></label>
-        ${B("たいけつする", "battle-start", "big-button")}
-        <p class="boss-fineprint">3回ずつ。2点さまでは引き分け。<br>時間切れは先生の勝ち。</p></div>`, "boss-setup");
+        ${B("たいけつする", "battle-start", "big-button", this.rule ? "" : "disabled")}
+        <p class="boss-fineprint">4回ずつ。HPのさが10までなら引き分け。</p></div>`, "boss-setup");
   }
   startBattle() {
     this.practice?.stop();
-    this.battle = { child: 0, teacher: 0, turn: "child", round: 0, childMiss: 0, teacherMiss: 0,
-      until: Date.now() + 90000, maskUntil: 0, used: { child: false, teacher: false }, attempts: { child: 0, teacher: 0 }, active: true };
-    this.battleDrill = this.catalog.drills.filter(d => d.ch === this.bossCh).at(-1);
-    this.battleEvents = this.battleDrill.positions[this.battleDrill.pos[0]].events[this.battleDrill.hands === "L" ? "L" : "R"].slice(0, 4);
+    this.battle = { child: 100, teacher: 100, turn: "child", round: 0,
+      maskUntil: 0, used: { child: false, teacher: false }, active: true, phase: "ready", token: 0 };
     this.renderBattle();
   }
-  renderBattle() {
-    this.practice?.stop();
+  battleTask() {
     const b = this.battle;
+    const drills = this.catalog.drills.filter(d => d.ch === this.bossCh);
+    const candidates = [];
+    for (const drill of drills) {
+      const events = drill.positions[drill.pos[0]].events;
+      for (const hand of ["R", "L"]) {
+        const notes = events[hand] || [];
+        if (notes.length && new Set(notes.map(n => n.t)).size === notes.length)
+          candidates.push({ drill, hand, notes, arpeggio: false });
+      }
+    }
+    if (!candidates.length) {
+      for (const drill of drills) {
+        const events = drill.positions[drill.pos[0]].events;
+        for (const hand of ["R", "L"]) {
+          const notes = events[hand] || [];
+          if (!notes.length) continue;
+          const sorted = [...notes].sort((a, b) => a.t - b.t || a.m - b.m);
+          candidates.push({ drill, hand, arpeggio: true,
+            notes: sorted.map((n, i) => ({ ...n, originalT: n.t, t: i * .25 })) });
+        }
+      }
+    }
+    const count = b.turn === "child" ? Math.min(8, 4 + Math.floor(b.round / 2) * 2) : 8;
+    const pool = b.turn === "child" ? candidates : [...candidates].reverse();
+    const candidate = pool.find(c => c.notes.length >= count) || pool[0];
+    this.battleDrill = candidate.drill;
+    this.battleHand = candidate.hand;
+    this.battleArpeggio = candidate.arpeggio;
+    this.battleEvents = candidate.notes.slice(0, count);
+    const intervals = this.battleEvents.slice(1).map((n, i) => n.t - this.battleEvents[i].t).filter(n => n > 0);
+    const min = intervals.length ? Math.min(...intervals) : .25;
+    this.battleBpm = Math.max(40, Math.min(90, Math.floor(min * 600)));
+    if (b.turn === "teacher" && this.rule === "先生は2ばいの速さ") this.battleBpm *= 2;
+  }
+  renderBattle() {
+    this.stopBattleMic();
+    const b = this.battle;
+    b.phase = "ready";
+    this.battleTask();
     const world = WORLDS[this.bossCh];
     const child = b.turn === "child";
-    this.shell("先生とたいけつ", `<div class="battle-hud"><div><span>${esc(this.a.buddy)}ときみ</span><strong>${b.child}</strong><meter max="12" value="${Math.max(0, 12 - b.teacher)}" aria-label="きみの体力"></meter></div>
-      <strong class="battle-time" role="timer">${Math.ceil((b.until - Date.now()) / 1000)}</strong><div><span>${esc(this.a.bossNames[this.bossCh] || world.title)}</span><strong>${b.teacher}</strong><meter max="12" value="${Math.max(0, 12 - b.child)}" aria-label="ボスの体力"></meter></div></div>
+    this.shell("先生とたいけつ", `<div class="battle-hud"><div><span>${esc(this.a.buddy)}ときみ</span><strong class="child-hp">${b.child}</strong><meter max="100" value="${b.child}" aria-label="きみの体力"></meter></div>
+      <strong class="battle-time" aria-label="拍"></strong><div><span>${esc(this.a.bossNames[this.bossCh] || world.title)}</span><strong class="teacher-hp">${b.teacher}</strong><meter max="100" value="${b.teacher}" aria-label="ボスの体力"></meter></div></div>
       <div class="battle-scene">${image(this.buddy(), "fighter buddy-fighter")}${image(world.boss, "fighter boss-fighter")}<span class="versus">VS</span><div class="hit-fx" hidden>${image("fx-1")}${image("fx-2")}</div></div>
-      <div class="battle-controls"><p class="battle-turn">${child ? "きみのばん！" : "先生のばん。きみがしんぱん！"} <small>${Math.floor(b.round / 2) + 1}/3</small></p>
-      <div class="battle-score" aria-label="たいけつの楽ふ"><img src="./data/drills/${this.battleDrill.positions[this.battleDrill.pos[0]].layouts[this.battleDrill.hands === "B" ? "B" : this.battleDrill.hands === "L" ? "L" : "R"].replace(".json", ".svg")}" alt="${words(this.battleDrill.title)}の楽ふ"><span class="score-mask" hidden>見えなくなった！</span></div>
-      <div class="battle-judges">${child ? '<span class="teacher-label">先生がはんてい</span>' : ""}${B("○ ひけた", "battle-judge:yes", "big-button")}${B("× もう1回", "battle-judge:no", "light-button")}</div>
-      ${B(child ? "先生：じゃまする" : "きみ：じゃまする", "interfere", "interfere", b.used[child ? "teacher" : "child"] ? 'disabled title="もうつかったよ"' : "")}<p class="battle-rule">${esc(this.customRule || this.rule)}</p><p class="battle-mic-status" role="status"></p></div>`, "battle-main");
-    window.scrollTo(0, 0);
+      <div class="battle-controls"><p class="battle-turn">${child ? "きみのかだい" : "先生のかだい"} <small>${Math.floor(b.round / 2) + 1}/4</small>${this.battleArpeggio ? "<br>わおんを 下から1音ずつ（丸の音だけ）" : ""}</p>
+      <div class="battle-score" aria-label="たいけつの楽ふ"><span class="score-mask" hidden>見えなくなった！</span></div>
+      <div class="battle-actions">${B("じゅんび OK", "battle-ready", "big-button")}${B("おわり", "battle-end-turn", "light-button")}</div>
+      <div class="battle-judges"><span class="teacher-label">先生がはんてい</span>${B("かんぺき", "battle-judge:100", "big-button")}${B("まあまあ", "battle-judge:65", "light-button")}${B("ミスあり", "battle-judge:30", "light-button")}</div>
+      ${B(child ? "先生：じゃまする" : "きみ：じゃまする", "interfere", "interfere", b.used[child ? "teacher" : "child"] ? "disabled" : "")}<p class="battle-rule">${esc([this.rule, this.customRule].filter(Boolean).join("・"))}</p><p class="battle-mic-status" role="status">じゅんびOKをおしてね</p></div>`, "battle-main");
     this.paintBattleScore(b.round).catch(error => this.notify(error.message));
-    if (child && this.a.input !== "teacher" && this.battleDrill.hands !== "B") this.battleListen();
   }
   async paintBattleScore(round) {
-    const hand = this.battleDrill.hands === "L" ? "L" : "R";
-    const layout = await this.layoutFor({ drillId: this.battleDrill.id, hand,
-      type: this.battleDrill.hands === "B" ? "teacher" : "play" });
+    const layout = await this.layoutFor({ drillId: this.battleDrill.id, hand: this.battleHand, type: "play" });
     if (this.route !== "boss" || this.battle?.round !== round) return;
     const svg = new DOMParser().parseFromString(layout.source, "image/svg+xml").documentElement;
-    const notes = layout.notes.filter(n => this.battleEvents.some(e => n.m === e.m && Math.abs(n.t - (e.gt ?? e.t)) < .0001));
+    const notes = layout.notes.filter(n => this.battleEvents.some(e => n.m === e.m && Math.abs(n.t - (e.gt ?? e.originalT ?? e.t)) < .0001));
+    if (!notes.length) return;
     const lastX = Math.max(...notes.map(n => n.x));
     const next = layout.notes.filter(n => n.x > lastX + .01);
     const right = next.length ? Math.max(lastX + 1.25, (Math.min(...next.map(n => n.x)) + lastX) / 2) : layout.viewBox[0] + layout.viewBox[2];
     const [, y, , h] = tightFrame(layout, notes, false);
     svg.setAttribute("viewBox", `${layout.viewBox[0]} ${y} ${right - layout.viewBox[0]} ${h}`);
-    svg.setAttribute("width", right - layout.viewBox[0]);
-    svg.setAttribute("height", h);
-    svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", `${childWords(this.battleDrill.title)}、はじめの4音`);
-    addBassNames(svg, notes, this.store.state.shodan.bassNames !== false, layout.staffLines);
-    const host = this.root.querySelector(".battle-score");
-    const mask = host.querySelector(".score-mask");
-    host.replaceChildren(svg, mask);
-  }
-  async battleListen() {
-    const hand = this.battleDrill.hands === "L" ? "L" : "R";
-    this.practice = new Practice({ drill: this.battleDrill,
-      position: { events: { [hand]: this.battleEvents }, end: 2 },
-      stage: { hand, metro: false }, piano: this.piano, input: "mic", bpm: 90,
-      onStatus: (text, kind) => {
-        const status = this.root.querySelector(".battle-mic-status");
-        if (status) status.textContent = kind === "teacher" ? "先生の○×でも、いけるよ。" : kind === "mic-error" ? "マイクがつかえません。先生の○×でいこう。" : kind === "wrong" ? "もう1回、音をさがそう。" : "ピアノの音を聞いているよ。";
-      },
-      onProgress: index => {
-        const score = this.root.querySelector(".battle-score");
-        if (score) score.dataset.index = index;
-        if (index) this.sound("note");
-      },
-      onEnd: () => this.battleJudge(true)
-    });
-    await this.practice.start();
-  }
-  battleJudge(ok) {
-    const b = this.battle;
-    if (!b?.active || this.busy) return;
-    if (Date.now() >= b.until) return this.endBattle(true);
-    this.practice?.stop();
-    const turn = b.turn;
-    if (!ok) {
-      b[turn + "Miss"]++;
-      this.sound("wrong");
-      if ((this.customRule || this.rule) === "ミス5回でまけ" && b[turn + "Miss"] >= 5) {
-        b[turn === "child" ? "teacher" : "child"] = 12;
-        b[turn] = 0;
-        return this.endBattle(false);
-      }
-      if ((this.customRule || this.rule) === "ミス5回でまけ") {
-        this.notify(`ミス ${b[turn + "Miss"]} / 5。もう1回いこう。`);
-        this.renderBattle();
-        return;
-      }
-      if ((this.customRule || this.rule) === "1回だけやり直し" && b.attempts[turn]++ === 0) {
-        this.notify("もう1回、いけるよ。");
-        this.renderBattle();
-        return;
-      }
-    } else {
-      b[turn] += 4;
-      this.sound("hit");
-      const target = this.root.querySelector(turn === "child" ? ".boss-fighter" : ".buddy-fighter");
-      target?.classList.add("wiggle");
-      this.root.querySelector(".hit-fx").hidden = false;
-      if (turn === "child") target.src = `./art/${WORLDS[this.bossCh].hurt}.webp`;
+    svg.setAttribute("width", right - layout.viewBox[0]); svg.setAttribute("height", h);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("role", "img"); svg.setAttribute("aria-label", childWords(this.battleDrill.title));
+    if (this.battleArpeggio) {
+      // 和音を下からひく順番を、符頭のそばに丸数字で示す。
+      this.battleEvents.forEach((event, index) => {
+        const n = notes.find(item => item.m === event.m && Math.abs(item.t - (event.gt ?? event.originalT)) < .0001);
+        if (!n) return;
+        const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        const group = notes.filter(item => Math.abs(item.t - (event.gt ?? event.originalT)) < .0001);
+        label.setAttribute("x", Math.min(...group.map(item => item.x)) - 1.1); label.setAttribute("y", n.y + .4);
+        label.setAttribute("text-anchor", "end"); label.setAttribute("font-size", "1.3"); label.setAttribute("fill", "#ad463e");
+        label.textContent = "①②③④⑤⑥⑦⑧"[index]; svg.append(label);
+      });
     }
-    if ((this.customRule || this.rule) === "速いほうが勝ち" && ok) b[turn] += Math.max(0, 2 - Math.floor((Date.now() - (b.turnStart || b.until - 90000)) / 10000));
-    b.round++;
-    b.turn = turn === "child" ? "teacher" : "child";
-    b.maskUntil = 0;
-    this.busy = true;
-    this.transition = setTimeout(() => {
-      this.busy = false;
-      if (!b.active) return;
-      if (b.round >= 6) this.endBattle(false);
-      else { b.turnStart = Date.now(); this.renderBattle(); }
-    }, 550);
+    this.battleEvents.forEach((event, index) => {
+      const n = notes.find(item => item.m === event.m && Math.abs(item.t - (event.gt ?? event.originalT ?? event.t)) < .0001);
+      if (!n) return;
+      const mark = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
+      mark.setAttribute("cx", n.x); mark.setAttribute("cy", n.y);
+      mark.setAttribute("rx", ".72"); mark.setAttribute("ry", ".45");
+      mark.setAttribute("fill", "#198754"); mark.setAttribute("visibility", "hidden");
+      mark.dataset.battleNote = index;
+      svg.append(mark);
+    });
+    const host = this.root.querySelector(".battle-score");
+    if (host) host.replaceChildren(svg, host.querySelector(".score-mask"));
+  }
+  stopBattleMic() {
+    if (this.battle) this.battle.token++;
+    cancelAnimationFrame(this.battleRaf);
+    clearTimeout(this.battleTimer);
+  }
+  async battleReady() {
+    const b = this.battle;
+    if (!b?.active || b.phase !== "ready") return;
+    b.phase = "opening";
+    const token = ++b.token;
+    const status = this.root.querySelector(".battle-mic-status");
+    status.textContent = "マイクをよういしています";
+    let mic;
+    try { mic = await openMic(this.piano); } catch { if (b.token === token) { status.textContent = "マイクがつかえません。先生のボタンでいこう。"; b.phase = "ready"; } return; }
+    if (b.token !== token || !b.active || this.route !== "boss") { releaseMic(); return; }
+    b.phase = "count";
+    const beat = 60000 / this.battleBpm;
+    for (let i = 1; i <= 4; i++) {
+      if (b.token !== token || !b.active) return;
+      this.root.querySelector(".battle-time").textContent = i;
+      status.textContent = String(i);
+      this.sound("tap");
+      await this.waitBattle(beat);
+    }
+    if (b.token !== token || !b.active) return;
+    b.phase = "listening";
+    this.root.querySelector(".battle-time").textContent = "●";
+    status.textContent = "ひいて！";
+    b.heard = []; b.wrongShown = 0;
+    const holder = createHolder(TOL.loose);
+    const start = performance.now();
+    const duration = (this.battleEvents.at(-1).t - this.battleEvents[0].t + (this.battleEvents.at(-1).d || 0)) * 240000 / this.battleBpm;
+    this.battleLater(() => this.battleFinishListening(), duration * 1.5 + 6000);
+    let finalTimer = null;
+    const frame = () => {
+      if (b.token !== token || !b.active || b.phase !== "listening") return;
+      const now = performance.now();
+      const dot = this.root.querySelector(".battle-time");
+      if (dot) dot.style.opacity = Math.floor((now - start) / beat) % 2 ? ".3" : "1";
+      if (!this.piano.micBlocked()) {
+        const x = mic.read();
+        let det = detect(x, mic.sampleRate);
+        const low = detect(x, mic.sampleRate * 2);
+        if (low.f > 0 && low.f / 2 < 180 && low.conf > det.conf) det = { ...low, f: low.f / 2 };
+        const result = holder.feed(now, det);
+        if (result) {
+          const m = Math.round(69 + 12 * Math.log2(result.freq / 440));
+          const at = now - result.held;
+          {
+            b.heard.push({ m, at });
+            const alignment = alignPerformance(this.battleEvents, b.heard);
+            const matches = alignment.matches;
+            for (const match of matches) {
+              const mark = this.root.querySelector(`[data-battle-note="${match.expectedIndex}"]`);
+              if (mark) mark.setAttribute("visibility", "visible");
+            }
+            if (alignment.wrong > (b.wrongShown || 0)) {
+              const score = this.root.querySelector(".battle-score");
+              score?.classList.remove("battle-mistake");
+              void score?.offsetWidth;
+              score?.classList.add("battle-mistake");
+              b.wrongShown = alignment.wrong;
+            }
+            if (!finalTimer && matches.some(match => match.expectedIndex === this.battleEvents.length - 1))
+              finalTimer = this.battleLater(() => this.battleFinishListening(), 1200);
+          }
+          holder.reset();
+        }
+      } else holder.reset();
+      if (!b.heard.length && now - start >= 8000) return this.battleFinishListening();
+      this.battleRaf = requestAnimationFrame(frame);
+    };
+    this.battleRaf = requestAnimationFrame(frame);
+  }
+  battleFinishListening() {
+    const b = this.battle;
+    if (!b?.active || b.phase !== "listening") return;
+    const result = scorePerformance(this.battleEvents, b.heard, this.battleBpm);
+    this.battleJudge(result, !b.heard.length);
+  }
+  battleJudge(result, silent = false) {
+    const b = this.battle;
+    if (!b?.active || b.phase === "result") return;
+    this.clearBattleTimers();
+    this.stopBattleMic();
+    b.phase = "result";
+    this.root.querySelector(".battle-time").textContent = "";
+    if (typeof result === "number") result = { teacherJudgment: true, total: result, critical: result >= 90, hits: null, missed: 0, wrong: 0, rhythmMarks: [] };
+    const damage = silent ? { toOpponent: 0, toSelf: 0 } : damageFor(result, b.turn, this.rule);
+    const opponent = b.turn === "child" ? "teacher" : "child";
+    const status = this.root.querySelector(".battle-mic-status");
+    const marks = result.rhythmMarks || [];
+    const rhythm = !marks.length ? "―" : marks.includes("△") ? "△" : marks.includes("○") ? "○" : "◎";
+    status.innerHTML = `<strong class="battle-result-card">${silent ? "聞こえなかった" : `音 ${result.hits ?? "―"}/${this.battleEvents.length}・ミスタッチ ${result.wrong}・リズム ${rhythm}<br>${result.total}点 ${result.critical ? "クリティカル！" : ""}`}</strong>`;
+    b.pendingDamage = { damage, opponent, turn: b.turn };
+    this.battleLater(() => {
+      status.innerHTML = "";
+      this.applyBattleDamage();
+      const target = this.root.querySelector(opponent === "teacher" ? ".boss-fighter" : ".buddy-fighter");
+      target?.classList.add("wiggle");
+      if (target && opponent === "teacher") target.src = `./art/${WORLDS[this.bossCh].hurt}.webp`;
+      this.root.querySelector(".battle-scene")?.insertAdjacentHTML("beforeend", `<span class="battle-damage ${opponent}">−${damage.toOpponent}</span>${damage.toSelf ? `<span class="battle-recoil ${b.pendingTurn || (opponent === "teacher" ? "child" : "teacher")}">${image("fx-6", "recoil-art")}<span class="recoil-impact">ドーン！ −${damage.toSelf}</span></span>` : ""}`);
+      this.battleLater(() => {
+        if (!b.child || !b.teacher || b.round >= 8) this.endBattle(false);
+        else this.renderBattle();
+      }, 1400);
+    }, 1600);
+  }
+  applyBattleDamage() {
+    const b = this.battle, pending = b?.pendingDamage;
+    if (!pending) return;
+    b.pendingDamage = null;
+    b[pending.opponent] = Math.max(0, b[pending.opponent] - pending.damage.toOpponent);
+    b[pending.turn] = Math.max(0, b[pending.turn] - pending.damage.toSelf);
+    const opponentHp = this.root.querySelector(`.${pending.opponent}-hp`), turnHp = this.root.querySelector(`.${pending.turn}-hp`);
+    if (opponentHp) opponentHp.textContent = b[pending.opponent];
+    if (turnHp) turnHp.textContent = b[pending.turn];
+    const meters = this.root.querySelectorAll(".battle-hud meter");
+    if (meters.length >= 2) { meters[0].value = b.child; meters[1].value = b.teacher; }
+    b.round++; b.turn = pending.opponent; b.maskUntil = 0;
   }
   endBattle(timedOut) {
     const b = this.battle;
     if (!b?.active) return;
     b.active = false;
     this.practice?.stop();
-    clearTimeout(this.transition);
+    this.stopBattleMic();
+    this.clearBattleTimers();
+    releaseMic();
     this.busy = false;
-    const result = battleResult(b.child, b.teacher, timedOut);
+    const result = Math.abs(b.child - b.teacher) <= 10 ? "draw" : b.child > b.teacher ? "win" : "lose";
     this.route = "boss-result";
     if (result === "win") {
       this.a.bosses[this.bossCh] = true;
@@ -738,10 +940,6 @@ export class Adventure {
     }
     const b = this.battle;
     if (this.route !== "boss" || !b?.active) return;
-    const left = Math.max(0, Math.ceil((b.until - Date.now()) / 1000));
-    const el = this.root.querySelector(".battle-time");
-    if (el) el.textContent = left;
-    if (!left) this.endBattle(true);
     const mask = this.root.querySelector(".score-mask");
     if (mask) mask.hidden = b.maskUntil <= Date.now();
   }
@@ -808,6 +1006,9 @@ export class Adventure {
       const d = next[kind === "rhythm-branch" && next.length > 1 ? 1 : 0];
       return this.navigate("lesson/" + d.id);
     }
+    if (kind === "confirm-repeat") return this.confirmModel();
+    if (kind === "confirm-done") { this.modelToken++; return this.correct(); }
+    if (kind === "confirm-key") return;
     if (kind === "fallback") return this.teacherFallback();
     if (kind === "mic-retry") { this.controls(); return this.listenForNotes(); }
     if (kind === "input") { this.a.input = value; this.save(); return this.renderQuestion(true); }
@@ -816,7 +1017,7 @@ export class Adventure {
     if (kind === "hint") {
       const q = this.q();
       const target = q.events[this.noteIndex]?.m || q.events[0].m;
-      this.setStatus(q.type === "finger" ? `ヒント：${q.events[0].f || 1}ばん。` : `ヒント：「${noteName(target)}」だよ。`);
+      this.setStatus(q.type === "finger" ? `ヒント：${q.events[this.noteIndex].f}ばん。` : `ヒント：「${noteName(target)}」だよ。`);
       this.root.querySelector(`[data-midi="${target}"]`)?.classList.add("key-hint");
       this.piano.note(target);
       return;
@@ -832,14 +1033,50 @@ export class Adventure {
     if (kind === "answer") {
       if (this.busy) return;
       const q = this.q();
-      const correct = q.type === "finger" ? Number(value) === (q.events[0].f || 1) : value === q.answer;
-      return correct ? this.correct() : this.wrong();
+      const target = q.events[this.noteIndex];
+      const correct = q.type === "finger" ? Number(value) === target.f : value === q.answer;
+      if (!correct && q.type === "finger") {
+        this.wrong(`${target.f}ばんだよ。もう1回。`);
+        const host = this.root.querySelector("#question-controls");
+        host.insertAdjacentHTML("beforeend", this.keys("confirm-key", Math.floor(target.m / 12) * 12));
+        const key = host.querySelector(`[data-midi="${target.m}"]`);
+        key?.classList.add("key-hint");
+        key?.insertAdjacentHTML("beforeend", `<b class="confirm-finger">${target.f}</b>`);
+        this.lessonLater(() => host.querySelector(".ad-keyboard")?.remove(), 1000);
+        return;
+      }
+      if (!correct) return this.wrong();
+      if (q.type === "finger" && this.noteIndex + 1 < q.events.length) {
+        this.paintScore(this.noteIndex + 1);
+        this.controls();
+        return;
+      }
+      if (q.recall && q.currentFinger) {
+        this.busy = true;
+        this.setStatus(q.currentFinger === target.f ? `今回も ${q.currentHand === "L" ? "左手" : "右手"}で ${q.currentFinger}ばん。同じ` : `今回は ${q.currentHand === "L" ? "左手" : "右手"}で ${q.currentFinger}ばん。同じ${noteName(target.m)}でも ちがうね`, "correct");
+        this.lessonLater(() => { this.busy = false; this.correct(); }, 1500);
+        return;
+      }
+      return this.correct();
     }
     if (kind === "tap") return this.tap();
     if (kind === "judge") return value === "yes" ? this.correct() : this.wrong("もう1回、先生とひこう。");
-    if (kind === "rule") { this.rule = value; this.customRule = ""; this.bossSetup(this.bossCh); return; }
+    if (kind === "battle-spin") {
+      el.disabled = true;
+      const result = RULES[Math.floor(Math.random() * RULES.length)];
+      const display = this.root.querySelector(".handicap-result");
+      for (let i = 0; i < 8; i++) {
+        if (!display.isConnected) return;
+        display.textContent = RULES[i % RULES.length];
+        await new Promise(resolve => setTimeout(resolve, 65));
+      }
+      if (!display.isConnected) return;
+      this.rule = result; this.spins++; return this.renderBossSetup();
+    }
     if (kind === "battle-start") { this.route = "boss"; return this.startBattle(); }
-    if (kind === "battle-judge") return this.battleJudge(value === "yes");
+    if (kind === "battle-judge") return this.battleJudge(Number(value));
+    if (kind === "battle-ready") return this.battleReady();
+    if (kind === "battle-end-turn") return this.battleFinishListening();
     if (kind === "interfere") {
       const b = this.battle;
       const user = b.turn === "child" ? "teacher" : "child";
@@ -850,7 +1087,6 @@ export class Adventure {
       this.maskTimer = setTimeout(() => this.clock(), 3000);
       el.disabled = true;
       this.clock();
-      this.sound("hit");
       return;
     }
     if (kind === "battle-finish") {
